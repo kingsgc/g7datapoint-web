@@ -1,0 +1,1083 @@
+diff --git a/.env.example b/.env.example
+index d481edf..68e06ee 100644
+--- a/.env.example
++++ b/.env.example
+@@ -108,4 +108,6 @@ PUSHER_APP_CLUSTER=mt1
+ MIX_PUSHER_APP_KEY="${PUSHER_APP_KEY}"
+ MIX_PUSHER_APP_CLUSTER="${PUSHER_APP_CLUSTER}"
+ 
+-FIREBASE_CREDENTIALS=
+\ No newline at end of file
++FIREBASE_CREDENTIALS=
++# Enable payouts only after sandbox and reconciliation approval.
++XIXAPAY_PAYOUTS_ENABLED=false
+diff --git a/G7-MOBILE-REVIEW.md b/G7-MOBILE-REVIEW.md
+new file mode 100644
+index 0000000..572ea37
+--- /dev/null
++++ b/G7-MOBILE-REVIEW.md
+@@ -0,0 +1,31 @@
++# G7DataPoint mobile + Xixapay integration review
++
++**Review branch only — do not deploy directly to production.** Based on web commit 03dc68336d474a6857a83df621fd50057deb2670 and mobile commit 3fc5d2b823571d96f92afd6b6c4de389c6f42624.
++
++## Candidate changes
++- Expo uses /api/mobile/v1 and expiring scoped Sanctum bearer tokens. Profile, balance, history, notifications, registration, data plans, account generation, PIN verification, wallet transfer, and bank payout endpoints are defined.
++- Mobile passwords/tokens are no longer kept in AsyncStorage. A fresh login is needed on cold launch; PIN/biometric-only login and biometric payments are disabled until secure native storage and server-side authorization are implemented.
++- Permanent Xixapay accounts require verified customer BVN/NIN. Provider keys remain on the server. Monnify auto-provisioning is disabled pending individual-KYC repair.
++- Funding webhook validates raw-body HMAC, successful event, amount, ownership, and unique event reference. Unrecorded existing dynamic accounts require manual reconciliation; new dynamic accounts are recorded.
++- Payouts require verified recipient, PIN, KYC, daily limit and fee-inclusive balance; reserve funds transactionally and preserve ambiguous outcomes as pending. Payout execution is opt-in (XIXAPAY_PAYOUTS_ENABLED=false by default). Provider payout/status contract must be confirmed before enabling.
++- Wallet-to-wallet transfer uses ordered balance locks and the existing app's ₦50 fee. Verify the fee policy and implement fee-revenue accounting before deployment.
++- Unported features deliberately report unavailable: airtime, data purchase, electricity, cable, exam, recharge/data PINs, KYC UI, push registration, settings updates, recovery, upgrades and other legacy routes need integration work and tests.
++- Legacy website SPA is prebuilt without editable React source; existing withdrawal form must be updated to supply verified account name, PIN and stable reference. Do not enable payouts until then.
++- Auto-refund cron disabled for unresolved bill purchases; reconcile against provider first. The old artisan command must not be invoked until reviewed.
++
++## Staging release gates
++1. Obtain backed-up sanitized existing MySQL schema. Public migrations create users but models target user; domain tables are missing. Do not run migrations on production blindly.
++2. composer install; php artisan migrate:status; php artisan migrate in staging; php artisan route:list --path=api/mobile/v1; php artisan test; syntax check changed PHP.
++3. npm ci; npx tsc --noEmit; npm run lint; build Expo Android/iOS using EXPO_PUBLIC_API_URL pointing to staging.
++4. Sandbox funding tests: bad signature, failed event, duplicate reference, concurrent replay, incorrect beneficiary, expired dynamic account. Confirm history and single credit; no negative credit.
++5. Test payouts, retries, insufficient funds, fee quote, network loss and provider status queries. Complete provider reconciliation/admin tools before enabling real payouts.
++6. Complete KYC/onboarding, privacy-safe identity storage, password reset, secure mobile key storage, biller contracts, authentication of every provider webhook, and admin permissions. Audit legacy invoice endpoints and ownership, token expiry, access control, and purchase debit/refund race conditions. Keep secrets out of GitHub.
++7. Deploy only after staging acceptance, provider approval, incident procedures and rollback plan.
++
++## Provider references
++- https://documentation.xixapay.com/service/virtual-account/create-virtual-account
++- https://documentation.xixapay.com/service/webhook/virtual-dynamic-account-webhook
++- https://documentation.xixapay.com/authentication/authentication-guide
++
++## Verification limitations
++Environment has Node but not PHP, Composer, MySQL, mobile SDK or installed project dependencies. No live provider credentials were used and no money was transferred. Static source review is not production acceptance.
+diff --git a/app/Console/Kernel.php b/app/Console/Kernel.php
+index 334a295..86cc0a2 100644
+--- a/app/Console/Kernel.php
++++ b/app/Console/Kernel.php
+@@ -17,7 +17,7 @@ protected function schedule(Schedule $schedule)
+     {
+         // $schedule->command('inspire')->hourly();
+         $schedule->command('queue:work')->everyMinute()->withoutOverlapping();
+-        $schedule->command('transactions:auto-resolve --minutes=20')->everyFiveMinutes()->withoutOverlapping();
++        // Disabled: timeout is not proof of failure. Reconcile pending transactions against provider records.
+     }
+ 
+     /**
+diff --git a/app/Http/Controllers/API/MobileController.php b/app/Http/Controllers/API/MobileController.php
+new file mode 100644
+index 0000000..ef6fa1b
+--- /dev/null
++++ b/app/Http/Controllers/API/MobileController.php
+@@ -0,0 +1,183 @@
++<?php
++
++namespace App\Http\Controllers\API;
++
++use App\Http\Controllers\Controller;
++use App\Http\Controllers\APP\Auth as AppAuth;
++use App\Models\{User, History, Notif, Network, DataPlan, AdexKey, Setting};
++use App\Services\WalletService;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\{DB, Hash, Validator};
++use Illuminate\Support\Str;
++
++class MobileController extends Controller
++{
++    public function __construct()
++    {
++        $this->middleware('auth:sanctum')->except(['login', 'register']);
++        $this->middleware(function ($request, $next) {
++            $user = $request->user();
++            if (!$user || (int) $user->status !== 1 || !($user->currentAccessToken() instanceof \Laravel\Sanctum\PersonalAccessToken) || !$user->tokenCan('mobile')) {
++                return $this->fail('Account or session is unavailable.', 403);
++            }
++            return $next($request);
++        })->except(['login', 'register']);
++    }
++
++    private function fail(string $message, int $code = 422)
++    {
++        return response()->json(['status'=>'fail','msg'=>$message], $code);
++    }
++
++    public function login(Request $request)
++    {
++        $data = $request->validate(['email'=>'nullable|string|max:255','phone'=>'nullable|string|max:20','password'=>'required|string|max:255']);
++        $identifier = $data['email'] ?? $data['phone'] ?? '';
++        if (!$identifier) return $this->fail('Enter email or phone.');
++        $user = User::where('email', $identifier)->orWhere('phone', $identifier)->first();
++        if (!$user || !$this->validPassword($data['password'], (string) $user->password)) {
++            return $this->fail('Invalid credentials.', 401);
++        }
++        if ((int) $user->status !== 1) return $this->fail('Account must be active and verified.', 403);
++        if (password_needs_rehash($user->password, PASSWORD_DEFAULT)) {
++            $user->password = password_hash($data['password'], PASSWORD_DEFAULT);
++            $user->save();
++        }
++        $user->tokens()->where('name','g7-mobile')->delete();
++        $token = $user->createToken('g7-mobile', ['mobile'], now()->addHours(12))->plainTextToken;
++        return response()->json(['status'=>'success','apiKey'=>$token,'name'=>$user->name,'email'=>$user->email,'phone'=>$user->phone]);
++    }
++
++    private function validPassword(string $password, string $stored): bool
++    {
++        // Migrate legacy password digests only after validating the original password.
++        return password_verify($password, $stored)
++            || (preg_match('/^[a-f0-9]{32}$/i', $stored) && hash_equals(strtolower($stored), md5($password)))
++            || (preg_match('/^[a-f0-9]{10}$/i', $stored) && hash_equals(strtolower($stored), substr(sha1(md5($password)), 3, 10)));
++    }
++
++    public function register(Request $request, AppAuth $auth)
++    {
++        $d = $request->validate(['fname'=>'required|string|max:80','lname'=>'required|string|max:80','email'=>'required|email|max:255','phone'=>'required|digits:11','password'=>'required|string|min:8|max:128','transpin'=>'required|digits:4','referal'=>'nullable|string|max:12']);
++        $request->merge(['name'=>trim($d['fname'].' '.$d['lname']), 'username'=>'g7'.Str::lower(Str::random(10)), 'pin'=>$d['transpin'], 'ref'=>$d['referal'] ?? null]);
++        $response = $auth->Signup($request);
++        $result = $response->getData(true);
++        // Never return legacy API keys, PINs, or app tokens from signup.
++        return response()->json(['status'=>$result['status'] === 'success' ? 'success' : 'fail', 'msg'=>$result['status'] === 'unverify' ? 'Account created. Complete email verification on the website.' : ($result['message'] ?? 'Account created. Please sign in.')], $response->getStatusCode());
++    }
++
++    public function profile(Request $request)
++    {
++        $u = $request->user();
++        $name = preg_split('/\s+/', trim((string)$u->name), 2);
++        return response()->json(['status'=>'success','sId'=>$u->id,'sFname'=>$name[0] ?? '', 'sLname'=>$name[1] ?? '',
++            'sEmail'=>$u->email,'sPhone'=>$u->phone,'sWallet'=>(float)$u->bal,'sRefWallet'=>(float)$u->refbal,
++            'sType'=>match($u->type){'API'=>3,'AGENT'=>2,default=>1},'sRegStatus'=>(int)$u->status,
++            'sPinStatus'=>$u->pin !== null ? 1 : 0,'sKycStatus'=>(int)$u->kyc === 1 ? 'verified':'unverified',
++            'sReferal'=>$u->username, 'sAccountLimit'=>(float)$u->user_limit,
++            'sPalmpayBank'=>$u->palmpay,'sKolomoniBank'=>$u->kolo_moni,'sSafehavenBank'=>$u->safe,
++            'accountHolderName'=>$u->name,'whatsapp'=>\App\Models\General::first()?->app_whatsapp]);
++    }
++
++    public function balance(Request $request)
++    {
++        return response()->json(['status'=>'success','balance'=>(float)$request->user()->bal]);
++    }
++
++    public function history(Request $request)
++    {
++        $rows = History::where('user_id',$request->user()->id)->orderByDesc('id')->limit(200)->get()->map(fn($h)=>[
++            'tId'=>$h->id,'transref'=>$h->transid,'servicename'=>$h->role === 'credit' ? 'Wallet credit' : ucfirst((string)$h->role),
++            'servicedesc'=>$h->message,'amount'=>(string)$h->amount,'status'=>match((int)$h->plan_status){1=>0,2=>1,default=>5},
++            'oldbal'=>(string)$h->oldbal,'newbal'=>(string)$h->newbal,'date'=>$h->adex_date,'profit'=>'0']);
++        return response()->json(['status'=>'success','data'=>$rows]);
++    }
++
++    public function notifications(Request $request)
++    {
++        $rows = Notif::where('user_id',$request->user()->id)->orderByDesc('id')->limit(100)->get()->map(fn($n)=>[
++            'msgId'=>$n->id,'subject'=>$n->title,'message'=>$n->message,'dPosted'=>$n->date,'msgfor'=>$n->user_id]);
++        return response()->json(['status'=>'success','data'=>$rows]);
++    }
++
++    public function generateAccount(Request $request, WalletService $wallets)
++    {
++        $u = $request->user();
++        if ((int)$u->kyc !== 1) return $this->fail('Complete identity verification before opening a permanent account.');
++        $wallets->generateAccount($u);
++        $u->refresh();
++        if (!$u->safe && !$u->palmpay && !$u->kolo_moni) return $this->fail('Bank account generation is unavailable. Contact support.', 503);
++        return $this->profile($request);
++    }
++
++    public function verifyPin(Request $request)
++    {
++        $pin = (string)$request->input('pin','');
++        $stored = (string)$request->user()->pin;
++        if (!preg_match('/^\d{4}$/D',$pin) || !$stored || !hash_equals(str_pad($stored,4,'0',STR_PAD_LEFT),$pin)) {
++            return $this->fail('Incorrect transaction PIN.', 403);
++        }
++        return response()->json(['status'=>'success']);
++    }
++
++    public function transfer(Request $request)
++    {
++        $data = $request->validate(['recipient'=>'required|string|max:255','amount'=>'required|numeric|decimal:0,2|min:100|max:1000000','pin'=>'required|digits:4','ref'=>'required|string|max:100|regex:/^[a-zA-Z0-9_-]+$/']);
++        $pin = $this->verifyPin($request);
++        if ($pin->getStatusCode() !== 200) return $pin;
++        $sender = $request->user();
++        $receiver = User::where('status',1)->where(fn($q)=>$q->where('email',$data['recipient'])->orWhere('phone',$data['recipient']))->first();
++        if (!$receiver || $receiver->id === $sender->id) return $this->fail('Recipient is unavailable.');
++        if ((int)$sender->kyc !== 1 || (int)$receiver->kyc !== 1) return $this->fail('Both accounts must be identity verified.',403);
++        $ref = 'P2P-'.substr(hash('sha256',$sender->id.':'.$data['ref']),0,32);
++        $amount = round((float)$data['amount'],2);
++        $fee = 50.00; // Existing app advertised fee; keep this contract consistent.
++        return DB::transaction(function() use($sender,$receiver,$amount,$fee,$ref,$data) {
++            $accounts = User::whereIn('id',[$sender->id,$receiver->id])->orderBy('id')->lockForUpdate()->get()->keyBy('id');
++            $a = $accounts[$sender->id]; $b = $accounts[$receiver->id];
++            if ((int)$a->status !== 1 || (int)$b->status !== 1 || (int)$a->kyc !== 1 || (int)$b->kyc !== 1 || !$a->pin ||
++                !hash_equals(str_pad((string)$a->pin,4,'0',STR_PAD_LEFT),(string)$data['pin'])) return $this->fail('Accounts or PIN unavailable.',403);
++            $existing = History::where('user_id',$a->id)->where('transid',$ref)->first();
++            if ($existing) return response()->json(['status'=>'success','msg'=>'Transfer already recorded.','reference'=>$ref]);
++            $total = $amount+$fee;
++            if ((float)$a->bal < $total) return $this->fail('Insufficient balance including fees.');
++            $today = History::where('user_id',$a->id)->where('role','wallet_transfer')->whereDate('created_at',now()->toDateString())->sum('amount');
++            if ($today+$total > (float)$a->withdrawal_limit) return $this->fail('Daily transfer limit exceeded.');
++            $oldA=(float)$a->bal; $oldB=(float)$b->bal;
++            $a->update(['bal'=>round($oldA-$total,2)]);
++            $b->update(['bal'=>round($oldB+$amount,2)]);
++            History::create(['username'=>$a->username,'user_id'=>$a->id,'amount'=>$total,'message'=>'Wallet transfer to '.$b->username.' including fee','oldbal'=>$oldA,'newbal'=>$a->bal,'adex_date'=>now(),'plan_status'=>1,'transid'=>$ref,'role'=>'wallet_transfer','my_trans_id'=>$ref]);
++            History::create(['username'=>$b->username,'user_id'=>$b->id,'amount'=>$amount,'message'=>'Wallet transfer from '.$a->username,'oldbal'=>$oldB,'newbal'=>$b->bal,'adex_date'=>now(),'plan_status'=>1,'transid'=>$ref.'-IN','role'=>'credit','my_trans_id'=>$ref.'-IN']);
++            return response()->json(['status'=>'success','msg'=>'Transfer completed.','reference'=>$ref,'charges'=>$fee]);
++        },3);
++    }
++
++    public function dataPlans(Request $request)
++    {
++        $q = DataPlan::where('plan_status',1);
++        if ($request->filled('network')) $q->where('network',$request->input('network'));
++        $plans = $q->orderBy('id')->limit(1000)->get()->map(fn($p)=>[
++            'planId'=>$p->id,'planid'=>(string)$p->plan_id,'network'=>$p->network,'name'=>trim($p->plan_name.' '.$p->plan_size),
++            'price'=>(string)$p->smart,'userprice'=>(string)$p->smart,'agentprice'=>(string)$p->agent,'vendorprice'=>(string)$p->api,'type'=>$p->plan_type,'day'=>$p->plan_day]);
++        return response()->json(['status'=>'success','data'=>$plans]);
++    }
++
++    public function logout(Request $request)
++    {
++        $request->user()->currentAccessToken()->delete();
++        return response()->json(['status'=>'success']);
++    }
++
++    public function withdraw(Request $request, WithdrawalController $controller)
++    {
++        $pin = $this->verifyPin($request);
++        if ($pin->getStatusCode() !== 200) return $pin;
++        $request->merge(['bank'=>$request->input('bankName')]);
++        return $controller->Transfer($request);
++    }
++
++    public function verifyBank(Request $request, WithdrawalController $controller)
++    {
++        return $controller->verifyRecipient($request);
++    }
++}
+diff --git a/app/Http/Controllers/API/PaymentController.php b/app/Http/Controllers/API/PaymentController.php
+index a913a54..182bdd5 100644
+--- a/app/Http/Controllers/API/PaymentController.php
++++ b/app/Http/Controllers/API/PaymentController.php
+@@ -27,44 +27,50 @@ public function Xixapay(Request $request)
+     {
+         $adexKey = AdexKey::first();
+         $payload = $request->getContent();
+-        $secret = $adexKey->x_skey;
+-        $xixapay_signature = $request->header('xixapay');
+-        $hashkey = hash_hmac('sha256', $payload, $secret);
+-        if ($xixapay_signature !== $hashkey) {
++        $secret = (string) ($adexKey->x_skey ?? '');
++        $signature = (string) $request->header('xixapay', '');
++        if ($secret === '' || !hash_equals(hash_hmac('sha256', $payload, $secret), $signature)) {
+             return response()->json('Unknown source', 403);
+         }
+         $data = json_decode($payload, true);
+-        $status = $data['notification_status'];
+-        $amount_paid = floatval($data['amount_paid']);
++        if (!is_array($data)) return response()->json('Invalid payload', 422);
++        if (($data['notification_status'] ?? '') !== 'payment_successful' ||
++            ($data['transaction_status'] ?? '') !== 'success') {
++            return response()->json('Event ignored', 200);
++        }
++        $validator = Validator::make($data, [
++            'transaction_id'=>'required|string|max:190',
++            'amount_paid'=>'required|numeric|min:0.01|max:100000000|decimal:0,2',
++            'customer.email'=>'required|email',
++            'receiver.account_number'=>'required|string|max:32',
++        ]);
++        if ($validator->fails()) return response()->json('Invalid payment details', 422);
++        $amount_paid = round((float)$data['amount_paid'], 2);
+         $reference = $data['transaction_id'];
+         $customer_email = $data['customer']['email'];
+-        if (Deposit::where('monify_ref', $reference)->exists()) {
+-            return response()->json('Transaction Ref Exists', 200);
+-        }
+-        $user = User::where(['email' => $customer_email, 'status' => 1])->first();
+-        if (!$user) {
+-            return response()->json('Unable to find user', 403);
+-        }
++        $account = $data['receiver']['account_number'];
++        if (Deposit::where('monify_ref', $reference)->exists()) return response()->json('Transaction Ref Exists', 200);
++        $user = User::where(['email'=>$customer_email,'status'=>1])->first();
++        if (!$user) return response()->json('Unable to find user', 422);
++        $static = in_array($account, array_map('strval', array_filter([$user->palmpay,$user->kolo_moni,$user->safe])), true);
++        $dynamic = DB::table('xixapay_dynamic_accounts')->where('user_id',$user->id)->where('account_number',$account)->where('amount',$amount_paid)->exists();
++        if (!$static && !$dynamic) return response()->json('Account ownership not confirmed', 422);
+         $setting = Setting::first();
++        if (!$setting) return response()->json('Payment configuration unavailable', 503);
+         $type = strtolower($setting->xixapay_charge_type ?? 'flat');
+-        $chargeValue = (float) $setting->xixapay_charge_value;
+-        $cap = (float) $setting->xixapay_charge_cap;
+-        if ($type === 'percentage') {
+-            $charges = ($amount_paid / 100) * $chargeValue;
+-            if ($cap > 0 && $charges > $cap) {
+-                $charges = $cap;
+-            }
+-        } else {
+-            $charges = $chargeValue;
+-        }
+-        $credit = $amount_paid - $charges;
++        $chargeValue = max(0, (float)$setting->xixapay_charge_value);
++        $cap = max(0, (float)$setting->xixapay_charge_cap);
++        $charges = $type === 'percentage' ? $amount_paid * $chargeValue / 100 : $chargeValue;
++        if ($type === 'percentage' && $cap > 0) $charges = min($cap, $charges);
++        $charges = min($amount_paid, round($charges, 2));
++        $credit = round($amount_paid - $charges, 2);
++        if ($credit <= 0) return response()->json('Payment requires reconciliation', 422);
+         $transid = $this->purchase_ref('AUTOMATED_');
+-        DB::beginTransaction();
+-        $user = User::where('id', $user->id)->lockForUpdate()->first();
+-        // Double-check reference inside transaction
+-        if (Deposit::where('monify_ref', $reference)->exists()) {
+-            DB::rollBack();
+-            return response()->json('Transaction Ref Exists', 200);
++        return DB::transaction(function () use ($user,$reference,$amount_paid,$credit,$charges,$transid) {
++        $user = User::where('id',$user->id)->lockForUpdate()->first();
++        if (Deposit::where('monify_ref',$reference)->exists() ||
++            !DB::table('xixapay_receipts')->insertOrIgnore(['reference'=>$reference,'user_id'=>$user->id,'created_at'=>now(),'updated_at'=>now()])) {
++            return response()->json('Transaction Ref Exists',200);
+         }
+         // Insert deposit
+         Deposit::create([
+@@ -110,8 +116,8 @@ public function Xixapay(Request $request)
+         ]);
+         // Referral
+         $this->handleReferral($user, $credit);
+-        DB::commit();
+         return response()->json('ok');
++        }, 3);
+     }
+      public function Billstack(Request $request)
+     {
+@@ -688,6 +694,8 @@ function ($attribute, $value, $fail) use ($request) {
+         $number            = $request->data['number'];
+         $validation_type   = $request->data['validation_type'];
+         $validation_input  = $request->data['validation_input'];
++        $adexKey = AdexKey::first();
++        if (!$adexKey || !$adexKey->x_skey || !$adexKey->x_akey || !$adexKey->x_business_id) return response()->json(['status'=>'fail','message'=>'Verification unavailable'],503);
+         $charges = ($request_type === 'bvn') ? 50 : 30;
+         $user = auth()->user();
+         if ($user->bal < $charges) {
+@@ -698,6 +706,10 @@ function ($attribute, $value, $fail) use ($request) {
+         }
+         DB::beginTransaction();
+         $user = User::where('id', $user->id)->lockForUpdate()->first();
++        if ($user->bal < $charges) {
++            DB::rollBack();
++            return response()->json(['status'=>'fail','message'=>'Insufficient balance'],403);
++        }
+         $oldBal = $user->bal;
+         $newBal = $oldBal - $charges;
+         $user->bal = $newBal;
+@@ -717,7 +729,7 @@ function ($attribute, $value, $fail) use ($request) {
+         ]);
+         DB::commit();
+         $adexKey = AdexKey::first();
+-        $response = Http::withHeaders([
++        $response = Http::connectTimeout(5)->timeout(20)->withHeaders([
+             'api-key'       => $adexKey->x_akey,
+             'Authorization' => 'Bearer ' . $adexKey->x_skey,
+         ])->post('https://api.xixapay.com/api/identity/verify', [
+@@ -729,7 +741,7 @@ function ($attribute, $value, $fail) use ($request) {
+         if (!$response->ok()) {
+             \Log::error('XixPay identity verify failed', [
+                 'status' => $response->status(),
+-                'body'   => $response->body(),
++
+                 'user_id' => $user->id,
+             ]);
+             return response()->json([
+@@ -774,28 +786,11 @@ function ($attribute, $value, $fail) use ($request) {
+                     'message' => 'Validation input does not match the identity record.'
+                 ], 400);
+             }
+-            $profileImagePath = null;
+-            if (!empty($apiData['biometric_data']['photo'])) {
+-                try {
+-                    $photoBase64 = $apiData['biometric_data']['photo'];
+-                    $photoData   = base64_decode($photoBase64);
+-
+-                    if ($photoData !== false) {
+-                        $fileName = 'kyc_' . $user->id . '_' . time() . '.jpg';
+-                        $filePath = 'kyc_profiles/' . $fileName;
+-                        \Storage::disk('public')->put($filePath, $photoData);
+-                        $profileImagePath = 'storage/' . $filePath;
+-                    }
+-                } catch (\Exception $e) {
+-                    $profileImagePath = null;
+-                }
+-            }
+             // ✅ Save verified KYC profile
+             KYCProfile::updateOrCreate(
+                 ['user_id' => $user->id],
+                 [
+                     'user_email'         => $user->email,
+-                    'profile_image'      => $profileImagePath,
+                     'request_type'       => $request_type,
+                     'number'             => $number,
+                     'phone_number'       => $apiData['contact_details']['phone_number'] ?? null,
+@@ -806,7 +801,7 @@ function ($attribute, $value, $fail) use ($request) {
+                     'first_name'         => $apiData['personal_details']['first_name'] ?? null,
+                     'last_name'          => $apiData['personal_details']['last_name'] ?? null,
+                     'middle_name'        => $apiData['personal_details']['middle_name'] ?? null,
+-                    'ServerResponse'     => $response->body()
++                    'ServerResponse'     => null
+                 ]
+             );
+             $user->bvn = $number;
+@@ -823,6 +818,7 @@ function ($attribute, $value, $fail) use ($request) {
+     public function DynamicAccount(Request $request)
+     {
+         $adexKey = AdexKey::first();
++        if (!$adexKey || !$adexKey->x_skey || !$adexKey->x_akey || !$adexKey->x_business_id) return response()->json(['status'=>'fail','message'=>'Payment unavailable'],503);
+         $validator = Validator::make($request->all(), [
+             'data.amount' => 'required|numeric|min:' . $adexKey->min . '|max:' . $adexKey->max,
+         ]);
+@@ -834,7 +830,7 @@ public function DynamicAccount(Request $request)
+         }
+         $check = auth()->user();
+         try {
+-            $create_dynamic = Http::withHeaders([
++            $create_dynamic = Http::connectTimeout(5)->timeout(20)->withHeaders([
+                 'Authorization' => 'Bearer ' . $adexKey->x_skey,
+                 'api-key' => $adexKey->x_akey,
+                 'Content-Type' => 'application/json',
+@@ -858,7 +854,9 @@ public function DynamicAccount(Request $request)
+             $bankName = $jsonData['bankAccounts'][0]['bankName'];
+             $accountName = $jsonData['bankAccounts'][0]['accountName'];
+             $accountNumber = $jsonData['bankAccounts'][0]['accountNumber'];
+-            $expirationTime = $jsonData['bankAccounts'][0]['expire_at'];
++            $expirationTime = $jsonData['bankAccounts'][0]['expire_at'] ?? null;
++            if (!preg_match('/^\d{10}$/D', (string)$accountNumber)) return response()->json(['status'=>'fail','message'=>'Invalid account returned by provider'],502);
++            DB::table('xixapay_dynamic_accounts')->insert(['user_id'=>$check->id,'account_number'=>$accountNumber,'amount'=>$request->data['amount'],'expires_at'=>$expirationTime ? Carbon::parse($expirationTime) : null,'created_at'=>now(),'updated_at'=>now()]);
+             return response()->json(['status' => 'success', 'message' => 'dynamic account created', 'data' => ['account_number' => $accountNumber, 'account_name' => $accountName, 'bank_name' =>  $bankName, 'expire_at' => $expirationTime, 'charges' => $this->getXixapayChargeText(), 'amount' => $request->data['amount']]], 200);
+         }
+         return response()->json(['status' => 'fail', 'message' => 'Unable to generate Dynamic Account Number Please Try Again Later'], 403);
+diff --git a/app/Http/Controllers/API/WithdrawalController.php b/app/Http/Controllers/API/WithdrawalController.php
+index d755eb5..3a6f7b0 100644
+--- a/app/Http/Controllers/API/WithdrawalController.php
++++ b/app/Http/Controllers/API/WithdrawalController.php
+@@ -1,268 +1,135 @@
+ <?php
+-
+ namespace App\Http\Controllers\API;
+ 
+ use App\Http\Controllers\Controller;
++use App\Models\{User, Withdraw, History, AdexKey, KYCProfile, Setting};
+ use Illuminate\Http\Request;
+-use App\Models\User;
+-use App\Models\Withdraw;
+-use App\Models\History;
+-use Illuminate\Support\Facades\DB;
+-use Illuminate\Support\Facades\Http;
+-use Illuminate\Support\Facades\Validator;
+-use Illuminate\Support\Facades\Log;
++use Illuminate\Support\Facades\{DB, Http, Log};
+ use Illuminate\Support\Str;
+-use Carbon\Carbon;
+-use App\Models\AdexKey;
+-use App\Models\KYCProfile;
+-use App\Models\Setting;
+ use Illuminate\Http\Client\ConnectionException;
+ 
+ class WithdrawalController extends Controller
+ {
+-    public function Transfer(Request $request)
++    private function fail(string $message, int $status = 422)
+     {
+-        Log::info('Withdrawal request received', $request->all());
+-
+-        $validator = Validator::make($request->all(), [
+-            'accountNumber' => 'required|numeric|digits:10',
+-            'amount'        => 'required|numeric|min:50|max:1000000',
+-            'bank'          => 'required|string',
+-            'narration'     => 'nullable|string|max:255',
+-        ]);
+-        if ($validator->fails()) {
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => $validator->errors()->first(),
+-            ], 400);
+-        }
++        return response()->json(['status'=>'fail','message'=>$message,'msg'=>$message],$status);
++    }
+ 
+-        $adexKey = AdexKey::first();
+-        $setting = Setting::first();
+-        if ($setting->withdraw != 1) {
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => "Withdrawal service is temporarily unavailable. Kindly try again later"
+-            ], 403);
+-        }
+-        $kyc = KYCProfile::where('user_id', auth()->id())->first();
+-        if (!$kyc) {
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'Kindly verify your account'
+-            ], 403);
+-        }
+-        if (!$adexKey) {
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'Service unavailable: Missing API keys',
+-            ], 503);
+-        }
++    private function configured()
++    {
++        $key = AdexKey::first();
++        return $key && $key->x_akey && $key->x_skey && $key->x_business_id ? $key : null;
++    }
+ 
+-        // ✅ Verify bank details BEFORE opening a DB transaction / row lock,
+-        // so we never hold a lock across a slow external HTTP call.
++    private function resolveBank(string $bank, string $number, AdexKey $key): ?array
++    {
+         try {
+-            $verifyResponse = Http::timeout(15)->post('https://api.xixapay.com/api/verify/bank', [
+-                "bank"          => $request->bank,
+-                "accountNumber" => $request->accountNumber,
+-            ]);
++            $response = Http::connectTimeout(5)->timeout(15)->withToken($key->x_skey)
++                ->withHeaders(['api-key'=>$key->x_akey])->acceptJson()
++                ->post('https://api.xixapay.com/api/verify/bank', ['bank'=>$bank,'accountNumber'=>$number]);
++            if (!$response->successful()) return null;
++            $json = $response->json();
++            $name = trim((string)($json['AccountName'] ?? ''));
++            if (!$name || !empty($json['error']) || in_array(strtolower((string)($json['status'] ?? '')),['fail','failed','error'],true)) return null;
++            return ['account_name'=>$name,'bank_name'=>(string)($json['BankName'] ?? $bank)];
+         } catch (ConnectionException $e) {
+-            Log::error('Bank verification connection failed', [
+-                'user_id' => auth()->id(),
+-                'error'   => $e->getMessage(),
+-            ]);
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'Bank verification service unreachable, please try again',
+-            ], 503);
+-        }
+-
+-        $verifyJson = $verifyResponse->json();
+-        if (!$verifyResponse->successful()) {
+-            Log::error('Bank verification failed', [
+-                'user_id'  => auth()->id(),
+-                'status'   => $verifyResponse->status(),
+-                'body'     => $verifyResponse->body(),
+-            ]);
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'Bank verification failed',
+-            ], 400);
+-        }
+-
+-        DB::beginTransaction();
+-
+-        // ✅ Lock user row
+-        $user = User::where('id', auth()->id())->lockForUpdate()->first();
+-        if (!$user) {
+-            DB::rollBack();
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'User not found',
+-            ], 404);
+-        }
+-
+-        $charges = $adexKey->withdrawal_charges;
+-        $amount  = (float) $request->amount;
+-        $total   = $amount + $charges;
+-
+-        // ✅ Check sufficient balance
+-        if ($user->bal < $total) {
+-            DB::rollBack();
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'Insufficient balance',
+-            ], 400);
+-        }
+-
+-        // ✅ Daily withdrawal limit
+-        $dailyLimit = (float) $user->withdrawal_limit;
+-        $todayTotal = (float) Withdraw::where('user_id', $user->id)
+-            ->where('plan_status', '!=', 2) // exclude failed
+-            ->whereDate('created_at', Carbon::today())
+-            ->sum('amount');
+-
+-        if (($todayTotal + $amount) > $dailyLimit) {
+-            DB::rollBack();
+-            return response()->json([
+-                'status'  => 'fail',
+-                'message' => 'Daily withdrawal limit of ₦' . number_format($dailyLimit) . ' exceeded',
+-            ], 400);
++            return null;
+         }
++    }
+ 
+-        // ✅ Save balances
+-        $oldBal = $user->bal;
+-        $newBal = $oldBal - $total;
+-
+-        // Deduct balance
+-        $user->update(['bal' => $newBal]);
+-
+-        // ✅ Generate IDs
+-        $transId   = bin2hex(random_bytes(10));
+-        $myTransId = strtoupper(Str::random(12));
+-
+-        $bankName    = $verifyJson['BankName'] ?? $request->bank;
+-        $accountName = $verifyJson['AccountName'] ?? '';
+-
+-        // ✅ Insert Withdraw
+-        $withdraw = Withdraw::create([
+-            'user_id'       => $user->id,
+-            'user_email'    => $user->email,
+-            'bank_name'     => $bankName,
+-            'accountName'   => $accountName,
+-            'accountNumber' => $request->accountNumber,
+-            'amount'        => $amount,
+-            'charges'       => $charges,
+-            'narration'     => $request->narration ?? "Withdrawal to {$request->bank}",
+-            'plan_status'   => 0,
+-            'oldbal'        => $oldBal,
+-            'newbal'        => $newBal,
+-            'plan_date'     => now(),
+-            'transid'       => $transId,
+-            'my_trans_id'   => $myTransId,
+-        ]);
++    public function verifyRecipient(Request $request)
++    {
++        $data = $request->validate(['bankName'=>'required|string|max:100','accountNumber'=>'required|digits:10']);
++        $key = $this->configured();
++        if (!$key) return $this->fail('Bank service unavailable.',503);
++        $resolved = $this->resolveBank($data['bankName'], (string)$data['accountNumber'], $key);
++        if (!$resolved) return $this->fail('Bank account could not be verified.',422);
++        return response()->json(['status'=>'success','data'=>$resolved,'charges'=>max(0,(float)$key->withdrawal_charges)]);
++    }
+ 
+-        // ✅ Insert History
+-        $history = History::create([
+-            'username'    => $user->username,
+-            'user_id'     => $user->id,
+-            'amount'      => $amount,
+-            'message'     => 'Withdrawal request to ' . $bankName . ' ' . $request->accountNumber,
+-            'oldbal'      => $oldBal,
+-            'newbal'      => $newBal,
+-            'adex_date'   => now(),
+-            'plan_status' => 0,
+-            'transid'     => $transId,
+-            'role'        => 'withdrawal',
+-            'my_trans_id' => $myTransId,
++    public function Transfer(Request $request)
++    {
++        // No credentials, PINs, recipient details, or raw provider payloads in logs.
++        $data = $request->validate([
++            'accountNumber'=>'required|digits:10','amount'=>'required|numeric|min:50|max:1000000|decimal:0,2',
++            'bank'=>'required|string|max:100','accountName'=>'required|string|max:255',
++            'narration'=>'nullable|string|max:255','pin'=>'required|digits:4','ref'=>'required|string|max:100|regex:/^[a-zA-Z0-9_-]+$/',
+         ]);
+-
+-        DB::commit();
++        $current = auth()->user();
++        if (!$current || (int)$current->status !== 1) return $this->fail('Account is not active.',403);
++        if (!$current->pin || !hash_equals(str_pad((string)$current->pin,4,'0',STR_PAD_LEFT),(string)$data['pin'])) return $this->fail('Invalid transaction PIN.',403);
++        $key = $this->configured();
++        $setting = Setting::first();
++        if (!config('services.xixapay.payouts_enabled',false) || !$key || !$setting || (int)$setting->withdraw !== 1) return $this->fail('Withdrawals are unavailable.',503);
++        if ((int)$current->kyc !== 1 || !KYCProfile::where('user_id',$current->id)->exists()) return $this->fail('Complete identity verification.',403);
++        $amount = round((float)$data['amount'],2);
++        $charges = round(max(0,(float)$key->withdrawal_charges),2);
++        $total = round($amount+$charges,2);
++        // Same user + reference is never submitted twice even after an uncertain response.
++        $reference = 'WD-'.hash('sha256',$current->id.':'.$data['ref']);
++        $prior = DB::table('xixapay_payout_requests')->where('reference',$reference)->first();
++        if ($prior) return $this->existing($prior->withdraw_reference);
++        $resolved = $this->resolveBank($data['bank'],(string)$data['accountNumber'],$key);
++        if (!$resolved || strcasecmp(trim($data['accountName']),$resolved['account_name']) !== 0)
++            return $this->fail('Recipient could not be confirmed. Verify the bank account again.');
++        $reserved = DB::transaction(function () use ($current,$data,$reference,$resolved,$amount,$charges,$total) {
++            $user = User::where('id',$current->id)->lockForUpdate()->firstOrFail();
++            $prior = DB::table('xixapay_payout_requests')->where('reference',$reference)->first();
++            if ($prior) return ['existing'=>$prior->withdraw_reference];
++            if ((int)$user->status !== 1 || (int)$user->kyc !== 1 ||
++                !$user->pin || !hash_equals(str_pad((string)$user->pin,4,'0',STR_PAD_LEFT),(string)$data['pin'])) return ['error'=>'Account or PIN is no longer valid.'];
++            if ((float)$user->bal < $total) return ['error'=>'Insufficient balance, including fees.'];
++            $today = Withdraw::where('user_id',$user->id)->where('plan_status','!=',2)->whereDate('created_at',now()->toDateString())->sum('amount');
++            if ($today+$amount > (float)$user->withdrawal_limit) return ['error'=>'Daily withdrawal limit exceeded.'];
++            $transId = (string)Str::uuid();
++            $old = (float)$user->bal; $new = round($old-$total,2);
++            DB::table('xixapay_payout_requests')->insert(['reference'=>$reference,'user_id'=>$user->id,'withdraw_reference'=>$transId,'created_at'=>now(),'updated_at'=>now()]);
++            $user->update(['bal'=>$new]);
++            Withdraw::create(['user_id'=>$user->id,'user_email'=>$user->email,'bank_name'=>$resolved['bank_name'],'accountName'=>$resolved['account_name'],
++                'accountNumber'=>$data['accountNumber'],'amount'=>$amount,'charges'=>$charges,'narration'=>$data['narration'] ?? 'Bank transfer',
++                'plan_status'=>0,'oldbal'=>$old,'newbal'=>$new,'plan_date'=>now(),'transid'=>$transId,'my_trans_id'=>$transId]);
++            History::create(['user_id'=>$user->id,'username'=>$user->username,'amount'=>$total,'message'=>'Bank transfer pending: '.$resolved['bank_name'],
++                'oldbal'=>$old,'newbal'=>$new,'adex_date'=>now(),'plan_status'=>0,'transid'=>$transId,'my_trans_id'=>$transId,'role'=>'withdrawal']);
++            return ['reference'=>$transId];
++        },3);
++        if (isset($reserved['error'])) return $this->fail($reserved['error']);
++        if (isset($reserved['existing'])) return $this->existing($reserved['existing']);
++        $transId = $reserved['reference'];
+         try {
+-            $response = Http::timeout(30)->withHeaders([
+-                'api-key'       => $adexKey->x_akey,
+-                'Authorization' => 'Bearer ' . $adexKey->x_skey,
+-            ])->post("https://api.xixapay.com/api/v1/transfer", [
+-                "businessId"    => $adexKey->x_business_id,
+-                "amount"        => $amount,
+-                "bank"          => $request->bank,
+-                "narration"     => $request->narration,
+-                "accountNumber" => $request->accountNumber,
+-            ]);
+-
+-            $apiResponse = $response->json();
+-            $withdraw->update(['serverResponse' => $response->body()]);
+-            if ($response->successful() && isset($apiResponse['status']) && strtolower($apiResponse['status']) === 'success') {
+-                // ✅ Success
+-                $withdraw->update(['plan_status' => 1]);
+-                $history->update([
+-                    'plan_status' => 1,
+-                    'message'     => 'Withdrawal of ₦' . number_format($amount) . ' to account '
+-                        . $request->accountNumber . ' (' . ($accountName ?: 'N/A') . ') '
+-                        . 'at ' . $bankName . ' was completed successfully.',
++            // Legacy payout contract: verify the provider's production response and
++            // final-status semantics before enabling this service for real money.
++            $response = Http::connectTimeout(5)->timeout(30)->withToken($key->x_skey)
++                ->withHeaders(['api-key'=>$key->x_akey])->acceptJson()
++                ->post('https://api.xixapay.com/api/v1/transfer', [
++                    'businessId'=>$key->x_business_id,'amount'=>$amount,'bank'=>$data['bank'],
++                    'accountNumber'=>$data['accountNumber'],'narration'=>$data['narration'] ?? ('G7 '.$transId)
+                 ]);
+-                return response()->json([
+-                    'status'  => 'success',
+-                    'message' => 'Withdrawal of ₦' . number_format($amount) . ' to account '
+-                        . $request->accountNumber . ' (' . ($accountName ?: 'N/A') . ') '
+-                        . 'at ' . $bankName . ' was completed successfully.',
+-                    'data'    => [
+-                        'transaction_id'  => $transId,
+-                        'amount'          => $amount,
+-                        'charges'         => $charges,
+-                        'account_name'    => $accountName,
+-                        'account_number'  => $request->accountNumber,
+-                        'bank'            => $bankName,
+-                        'balance_before'  => $oldBal,
+-                        'balance_after'   => $newBal,
+-                        'today_withdrawn' => $todayTotal + $amount,
+-                        'daily_limit'     => $dailyLimit,
+-                    ]
+-                ], 200);
+-            }
+-
+-            Log::error('Xixapay transfer did not report success', [
+-                'withdraw_id'  => $withdraw->id,
+-                'my_trans_id'  => $myTransId,
+-                'http_status'  => $response->status(),
+-                'api_response' => $apiResponse,
+-            ]);
+-            $failureReason = $apiResponse['message'] ?? $apiResponse['error'] ?? 'Transfer failed';
+-        } catch (ConnectionException $e) {
+-            Log::error('Xixapay transfer connection failed', [
+-                'withdraw_id' => $withdraw->id,
+-                'my_trans_id' => $myTransId,
+-                'error'       => $e->getMessage(),
+-            ]);
+-            $withdraw->update(['serverResponse' => 'ConnectionException: ' . $e->getMessage()]);
+-            $failureReason = 'Transfer service unreachable';
++            $json = $response->json();
++            // Do not treat a network timeout, rejection, HTTP success, or accepted
++            // response alone as proof a payout did or did not settle.
++            $providerRef = is_array($json) ? ($json['transaction_id'] ?? null) : null;
++            $final = $response->successful() && is_array($json) && ($json['transaction_status'] ?? '') === 'success' && is_string($providerRef) && $providerRef !== '';
++            DB::transaction(function () use ($transId,$final,$providerRef,$response) {
++                $record = Withdraw::where('transid',$transId)->lockForUpdate()->firstOrFail();
++                if ((int)$record->plan_status !== 0) return;
++                $record->update(['plan_status'=>$final ? 1 : 0,'serverResponse'=>json_encode(['provider_reference'=>$providerRef,'http_status'=>$response->status(),'final'=>$final])]);
++                if ($final) History::where('transid',$transId)->update(['plan_status'=>1,'message'=>'Bank transfer completed']);
++            });
++        } catch (\Throwable $e) {
++            Log::warning('Payout requires reconciliation',['reference'=>$transId]);
+         }
++        return $this->existing($transId);
++    }
+ 
+-        // ❌ Failure: Refund user
+-        DB::beginTransaction();
+-        $user = User::where('id', $user->id)->lockForUpdate()->first();
+-        $user->bal += $total;
+-        $user->save();
+-
+-        $withdraw->update([
+-            'plan_status' => 2,
+-            'narration'   => $withdraw->narration . ' | FAILED: ' . $failureReason,
+-            'oldbal'      => $user->bal - $total,
+-            'newbal'      => $user->bal,
+-        ]);
+-
+-        $history->update([
+-            'message'     => 'Refund for failed withdrawal to ' . $bankName . ' ' . $request->accountNumber . ' — ' . $failureReason,
+-            'plan_status' => 2,
+-            'oldbal'      => $user->bal - $total,
+-            'newbal'      => $user->bal,
+-        ]);
+-
+-        DB::commit();
+-
+-        return response()->json([
+-            'status'  => 'fail',
+-            'message' => 'Withdrawal failed. Your funds have been refunded.',
+-        ], 400);
++    private function existing(?string $reference)
++    {
++        $withdraw = Withdraw::where('user_id',auth()->id())->where('transid',$reference)->first();
++        if (!$withdraw) return $this->fail('Transfer reference unavailable.',409);
++        $status = match((int)$withdraw->plan_status) {1=>'success',2=>'fail',default=>'processing'};
++        return response()->json(['status'=>$status,'msg'=>$status === 'processing' ? 'Transfer awaiting confirmation. Do not retry with a new reference.' : ($status === 'success' ? 'Transfer completed.' : 'Transfer failed.'), 'data'=>[
++            'transaction_id'=>$withdraw->transid,'amount'=>(float)$withdraw->amount,'charges'=>(float)$withdraw->charges,
++            'account_name'=>$withdraw->accountName,'account_number'=>$withdraw->accountNumber,'bank'=>$withdraw->bank_name,
++            'balance_after'=>(float)$withdraw->newbal,
++        ]], $status === 'processing' ? 202 : 200);
+     }
+ }
+diff --git a/app/Http/Middleware/CheckJwtTokenMiddleware.php b/app/Http/Middleware/CheckJwtTokenMiddleware.php
+index 685940c..a2fd702 100644
+--- a/app/Http/Middleware/CheckJwtTokenMiddleware.php
++++ b/app/Http/Middleware/CheckJwtTokenMiddleware.php
+@@ -23,7 +23,7 @@ public function handle(Request $request, Closure $next)
+         $token = new TokenService();
+         if (in_array($request->headers->get('Origin'), $allowedURLs, true)) {
+             $request->merge(['system' => 'WEBSITE']);
+-            $user = User::where(['id' => $token->verifyToken($request->token ?? $request->id), 'status' => 1])->first();
++            $user = User::where(['id' => $token->verifyToken((string)($request->token ?? $request->id ?? '')), 'status' => 1])->first();
+             if (!$user) {
+                 return response()->json(['message' => 'Kindly reload the user dashbaord, session  expired', 'status' => 'fail'], 401);
+             }
+@@ -36,7 +36,7 @@ public function handle(Request $request, Closure $next)
+             if ($authorizationHeader === FrontendSecure::sharedKey()) {
+                 $request->merge(['system' => 'APP', 'request-id' => (string) \Illuminate\Support\Str::uuid()]);
+                  $userToken = $request->token ?? $request->app_key ?? $request->user_id ?? $request->id ?? null;
+-                $user = User::where(['id' => $token->verifyAppToken($userToken), 'status' => 1])->first();
++                $user = User::where(['id' => $token->verifyAppToken((string)$userToken), 'status' => 1])->first();
+                 if (!$user) {
+                     return response()->json(['message' => 'session  expired', 'status' => 'fail'], 401);
+                 }
+diff --git a/app/Models/User.php b/app/Models/User.php
+index 65a6d13..8e8f25d 100644
+--- a/app/Models/User.php
++++ b/app/Models/User.php
+@@ -98,6 +98,6 @@ protected static function booted()
+ 
+      public function canAccessPanel(Panel $panel): bool
+     {
+-        return true;
++        return $this->type === 'ADMIN' && (int) $this->status === 1;
+     }
+ }
+diff --git a/app/Services/TokenService.php b/app/Services/TokenService.php
+index a8284da..284267f 100644
+--- a/app/Services/TokenService.php
++++ b/app/Services/TokenService.php
+@@ -42,6 +42,7 @@ public function generateAppToken(int $userId): ?string
+      */
+     public function verifyAppToken(string $appKey): ?int
+     {
++        if ($appKey === '') return null;
+         $user = User::where('app_key', $appKey)->first();
+         return $user?->id ?? null;
+     }
+@@ -51,6 +52,7 @@ public function verifyAppToken(string $appKey): ?int
+      */
+     public function verifyToken(string $adexKey): ?int
+     {
++        if ($adexKey === '') return null;
+         $user = User::where('adex_key', $adexKey)->first();
+         return $user?->id ?? null;
+     }
+diff --git a/app/Services/WalletService.php b/app/Services/WalletService.php
+index a002c77..c41f9bd 100644
+--- a/app/Services/WalletService.php
++++ b/app/Services/WalletService.php
+@@ -28,48 +28,40 @@ public function insertStock(User $user): void
+      * (Implement your logic here)
+      */
+     public function generateAccount(User $user): void {
+-        if(is_null($user->palmpay) || is_null($user->kolo_moni) || is_null($user->safe)){
+-            $adexKey = AdexKey::first();
+-            $bankCode = [];
+-            if(is_null($user->palmpay)){
+-                $bankCode[] = "20867";
+-            }
+-            if(is_null($user->kolo_moni)){
+-                $bankCode[] = '20987';
+-            }
+-            if(is_null($user->safe)){
+-                $bankCode[] = '29007';
+-            }
+-          $response = Http::withHeaders([
+-                'Authorization' => 'Bearer ' . $adexKey->x_skey,
+-                'api-key' => $adexKey->x_akey,
+-                'Content-Type' => 'application/json',
+-            ])->post('https://api.xixapay.com/api/v1/createVirtualAccount', [
+-                "name" =>  $user->username,
+-                "email" => $user->email,
+-                "bankCode" => $bankCode,
+-                "phoneNumber" => $user->phone,
+-                "businessId" => $adexKey->x_business_id,
+-                "accountType" => "static",
+-            ]);
+-            if($response->successful()){
+-                 $bankAccounts = $response->json('bankAccounts') ?? [];
+-                foreach($bankAccounts as $bank){
+-                        if($bank['bankCode'] == '20867'){
+-                            $user->palmpay = $bank['accountNumber'];
+-                        }
+-                        if($bank['bankCode'] == '20987'){
+-                            $user->kolo_moni = $bank['accountNumber'];
+-                        }
+-                        if($bank['bankCode'] == '29007'){
+-                            $user->safe = $bank['accountNumber'];
+-                        }
++        // Never provision unverified static accounts or use another person's identity.
++        if ((int)$user->kyc !== 1) return;
++        $kyc = \App\Models\KYCProfile::where('user_id',$user->id)->first();
++        $key = AdexKey::first();
++        if (!$kyc || !in_array($kyc->request_type,['bvn','nin'],true) ||
++            !preg_match('/^\d{11}$/D',(string)$kyc->number) ||
++            !$key || !$key->x_akey || !$key->x_skey || !$key->x_business_id) return;
++        $mapping = ['20867'=>'palmpay','20987'=>'kolo_moni','29007'=>'safe'];
++        $bankCodes = [];
++        foreach ($mapping as $code=>$attribute) if (!$user->$attribute) $bankCodes[] = (string)$code;
++        if (!$bankCodes) return;
++        try {
++            $response = Http::connectTimeout(5)->timeout(20)->withToken($key->x_skey)
++                ->withHeaders(['api-key'=>$key->x_akey])->acceptJson()
++                ->post('https://api.xixapay.com/api/v1/createVirtualAccount', [
++                    'name'=>$user->name, 'email'=>$user->email, 'phoneNumber'=>$user->phone,
++                    'bankCode'=>$bankCodes, 'businessId'=>$key->x_business_id,'accountType'=>'static',
++                    'id_type'=>$kyc->request_type,'id_number'=>(string)$kyc->number,
++                ]);
++            if (!$response->successful()) return;
++            $accounts = $response->json('bankAccounts');
++            if (!is_array($accounts)) return;
++            foreach ($accounts as $bank) {
++                $attribute = $mapping[(string)($bank['bankCode'] ?? '')] ?? null;
++                $number = (string)($bank['accountNumber'] ?? '');
++                if ($attribute && preg_match('/^\d{10}$/D',$number) && !$user->$attribute) {
++                    $user->$attribute = $number;
+                 }
+-                $user->save();
+             }
++            $user->save();
++        } catch (\Illuminate\Http\Client\ConnectionException $e) {
++            Log::warning('Xixapay account provisioning unavailable', ['user_id'=>$user->id]);
+         }
+-
+-        $this->generateMonnifyAccount($user);
++        // Legacy Monnify provisioning is disabled here pending a separate KYC-safe repair.
+     }
+ 
+     /**
+diff --git a/config/services.php b/config/services.php
+index 2a1d616..061a6a7 100644
+--- a/config/services.php
++++ b/config/services.php
+@@ -1,6 +1,10 @@
+ <?php
+ 
+ return [
++    'xixapay' => [
++        'payouts_enabled' => env('XIXAPAY_PAYOUTS_ENABLED', false),
++    ],
++
+ 
+     /*
+     |--------------------------------------------------------------------------
+diff --git a/database/migrations/2027_01_01_000001_create_xixapay_payment_guards.php b/database/migrations/2027_01_01_000001_create_xixapay_payment_guards.php
+new file mode 100644
+index 0000000..d6e607e
+--- /dev/null
++++ b/database/migrations/2027_01_01_000001_create_xixapay_payment_guards.php
+@@ -0,0 +1,35 @@
++<?php
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration {
++    public function up(): void
++    {
++        Schema::create('xixapay_receipts', function (Blueprint $table) {
++            $table->string('reference', 190)->primary();
++            $table->unsignedBigInteger('user_id');
++            $table->timestamps();
++        });
++        Schema::create('xixapay_dynamic_accounts', function (Blueprint $table) {
++            $table->id();
++            $table->unsignedBigInteger('user_id')->index();
++            $table->string('account_number', 32)->index();
++            $table->decimal('amount', 16, 2);
++            $table->timestamp('expires_at')->nullable();
++            $table->timestamps();
++        });
++        Schema::create('xixapay_payout_requests', function (Blueprint $table) {
++            $table->string('reference', 190)->primary();
++            $table->unsignedBigInteger('user_id')->index();
++            $table->string('withdraw_reference', 190)->nullable();
++            $table->timestamps();
++        });
++    }
++    public function down(): void
++    {
++        Schema::dropIfExists('xixapay_payout_requests');
++        Schema::dropIfExists('xixapay_dynamic_accounts');
++        Schema::dropIfExists('xixapay_receipts');
++    }
++};
+diff --git a/resources/views/email/welcome.blade.php b/resources/views/email/welcome.blade.php
+index 1015c61..8d5c26c 100644
+--- a/resources/views/email/welcome.blade.php
++++ b/resources/views/email/welcome.blade.php
+@@ -154,10 +154,6 @@
+                                                                                 style="font-weight:lighter;" class="">{{
+                                                                                 $username }}</span>
+                                                                             <br>
+-                                                                            <span style="font-weight:bold;">Transaction
+-                                                                                Pn: &nbsp;</span><span
+-                                                                                style="font-weight:lighter;" class="">{{
+-                                                                                $pin }}</span>
+                                                                             <br>
+                                                                             <br><br>
+                                                                             <br>
+diff --git a/routes/api.php b/routes/api.php
+index 865f890..4476775 100644
+--- a/routes/api.php
++++ b/routes/api.php
+@@ -134,7 +134,7 @@
+ // fund
+ // Route::any('monnify_webhook_new_fund_g_developer_errfgddgdhe', [PaymentController::class, 'MonnifyWebhook']);
+ Route::any('callback/simserver', [WebhookController::class, 'Simserver']);
+-Route::any('xixapay/calling/payment/secure/techboy/6392', [PaymentController::class, 'Xixapay']);
++Route::post('xixapay/calling/payment/secure/techboy/6392', [PaymentController::class, 'Xixapay']);
+ Route::any('quicklysim/connect/secure/hssh/techboy/8637', [WebhookController::class, 'Quicklysim']);
+ Route::any('paystack/adex/secure/{id}/secure', [PaymentController::class, 'Paystack']);
+ Route::post('adex/webhook/secure', [WebhookController::class, 'AdexWebhook']);
+@@ -178,6 +178,23 @@
+         Route::get('check/banks/user/gstar/{id}/secure/this/site/here', [Banks::class, 'GetBanksArray']);
+         Route::post('update-kyc-here/adex/secure', [PaymentController::class, 'UpdateKYC']);
+         Route::post('update-kyc-address/adex/secure', [PaymentController::class, 'UpdateKYCAddress']);
+-        Route::post('withdraw', [WithdrawalController::class, 'Transfer']);
++        Route::post('withdraw', [WithdrawalController::class, 'Transfer'])->middleware('throttle:5,1');
+     });
+-});
+\ No newline at end of file
++});
++// Mobile v1: separate contract for the Expo client, with scoped Sanctum tokens.
++Route::prefix('mobile/v1')->group(function () {
++    $mobile = \App\Http\Controllers\API\MobileController::class;
++    Route::post('account/login', [$mobile,'login'])->middleware('throttle:5,1');
++    Route::post('account/register', [$mobile,'register'])->middleware('throttle:3,1');
++    Route::get('user', [$mobile,'profile']);
++    Route::get('wallet/balance', [$mobile,'balance']);
++    Route::get('transactions', [$mobile,'history']);
++    Route::get('notifications', [$mobile,'notifications']);
++    Route::post('user/generate-account', [$mobile,'generateAccount'])->middleware('throttle:3,1');
++    Route::post('user/verify-pin', [$mobile,'verifyPin'])->middleware('throttle:5,1');
++    Route::post('wallet/verify-bank', [$mobile,'verifyBank'])->middleware('throttle:10,1');
++    Route::post('wallet/withdraw', [$mobile,'withdraw'])->middleware('throttle:5,1');
++    Route::post('account/logout', [$mobile,'logout']);
++    Route::post('wallet/transfer', [$mobile,'transfer'])->middleware('throttle:5,1');
++    Route::get('data/plans', [$mobile,'dataPlans']);
++});

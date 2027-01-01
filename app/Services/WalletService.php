@@ -28,48 +28,40 @@ class WalletService
      * (Implement your logic here)
      */
     public function generateAccount(User $user): void {
-        if(is_null($user->palmpay) || is_null($user->kolo_moni) || is_null($user->safe)){
-            $adexKey = AdexKey::first();
-            $bankCode = [];
-            if(is_null($user->palmpay)){
-                $bankCode[] = "20867";
-            }
-            if(is_null($user->kolo_moni)){
-                $bankCode[] = '20987';
-            }
-            if(is_null($user->safe)){
-                $bankCode[] = '29007';
-            }
-          $response = Http::withHeaders([
-                'Authorization' => 'Bearer ' . $adexKey->x_skey,
-                'api-key' => $adexKey->x_akey,
-                'Content-Type' => 'application/json',
-            ])->post('https://api.xixapay.com/api/v1/createVirtualAccount', [
-                "name" =>  $user->username,
-                "email" => $user->email,
-                "bankCode" => $bankCode,
-                "phoneNumber" => $user->phone,
-                "businessId" => $adexKey->x_business_id,
-                "accountType" => "static",
-            ]);
-            if($response->successful()){
-                 $bankAccounts = $response->json('bankAccounts') ?? [];
-                foreach($bankAccounts as $bank){
-                        if($bank['bankCode'] == '20867'){
-                            $user->palmpay = $bank['accountNumber'];
-                        }
-                        if($bank['bankCode'] == '20987'){
-                            $user->kolo_moni = $bank['accountNumber'];
-                        }
-                        if($bank['bankCode'] == '29007'){
-                            $user->safe = $bank['accountNumber'];
-                        }
+        // Never provision unverified static accounts or use another person's identity.
+        if ((int)$user->kyc !== 1) return;
+        $kyc = \App\Models\KYCProfile::where('user_id',$user->id)->first();
+        $key = AdexKey::first();
+        if (!$kyc || !in_array($kyc->request_type,['bvn','nin'],true) ||
+            !preg_match('/^\d{11}$/D',(string)$kyc->number) ||
+            !$key || !$key->x_akey || !$key->x_skey || !$key->x_business_id) return;
+        $mapping = ['20867'=>'palmpay','20987'=>'kolo_moni','29007'=>'safe'];
+        $bankCodes = [];
+        foreach ($mapping as $code=>$attribute) if (!$user->$attribute) $bankCodes[] = (string)$code;
+        if (!$bankCodes) return;
+        try {
+            $response = Http::connectTimeout(5)->timeout(20)->withToken($key->x_skey)
+                ->withHeaders(['api-key'=>$key->x_akey])->acceptJson()
+                ->post('https://api.xixapay.com/api/v1/createVirtualAccount', [
+                    'name'=>$user->name, 'email'=>$user->email, 'phoneNumber'=>$user->phone,
+                    'bankCode'=>$bankCodes, 'businessId'=>$key->x_business_id,'accountType'=>'static',
+                    'id_type'=>$kyc->request_type,'id_number'=>(string)$kyc->number,
+                ]);
+            if (!$response->successful()) return;
+            $accounts = $response->json('bankAccounts');
+            if (!is_array($accounts)) return;
+            foreach ($accounts as $bank) {
+                $attribute = $mapping[(string)($bank['bankCode'] ?? '')] ?? null;
+                $number = (string)($bank['accountNumber'] ?? '');
+                if ($attribute && preg_match('/^\d{10}$/D',$number) && !$user->$attribute) {
+                    $user->$attribute = $number;
                 }
-                $user->save();
             }
+            $user->save();
+        } catch (\Illuminate\Http\Client\ConnectionException $e) {
+            Log::warning('Xixapay account provisioning unavailable', ['user_id'=>$user->id]);
         }
-
-        $this->generateMonnifyAccount($user);
+        // Legacy Monnify provisioning is disabled here pending a separate KYC-safe repair.
     }
 
     /**

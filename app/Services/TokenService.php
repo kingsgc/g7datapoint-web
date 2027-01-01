@@ -42,6 +42,7 @@ class TokenService
      */
     public function verifyAppToken(string $appKey): ?int
     {
+        if ($appKey === '') return null;
         $user = User::where('app_key', $appKey)->first();
         return $user?->id ?? null;
     }
@@ -51,6 +52,7 @@ class TokenService
      */
     public function verifyToken(string $adexKey): ?int
     {
+        if ($adexKey === '') return null;
         $user = User::where('adex_key', $adexKey)->first();
         return $user?->id ?? null;
     }

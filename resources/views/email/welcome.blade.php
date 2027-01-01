@@ -154,10 +154,6 @@
                                                                                 style="font-weight:lighter;" class="">{{
                                                                                 $username }}</span>
                                                                             <br>
-                                                                            <span style="font-weight:bold;">Transaction
-                                                                                Pn: &nbsp;</span><span
-                                                                                style="font-weight:lighter;" class="">{{
-                                                                                $pin }}</span>
                                                                             <br>
                                                                             <br><br>
                                                                             <br>

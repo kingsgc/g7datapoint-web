@@ -1,6 +1,10 @@
 <?php
 
 return [
+    'xixapay' => [
+        'payouts_enabled' => env('XIXAPAY_PAYOUTS_ENABLED', false),
+    ],
+
 
     /*
     |--------------------------------------------------------------------------

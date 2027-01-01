@@ -23,7 +23,7 @@ class CheckJwtTokenMiddleware
         $token = new TokenService();
         if (in_array($request->headers->get('Origin'), $allowedURLs, true)) {
             $request->merge(['system' => 'WEBSITE']);
-            $user = User::where(['id' => $token->verifyToken($request->token ?? $request->id), 'status' => 1])->first();
+            $user = User::where(['id' => $token->verifyToken((string)($request->token ?? $request->id ?? '')), 'status' => 1])->first();
             if (!$user) {
                 return response()->json(['message' => 'Kindly reload the user dashbaord, session  expired', 'status' => 'fail'], 401);
             }
@@ -36,7 +36,7 @@ class CheckJwtTokenMiddleware
             if ($authorizationHeader === FrontendSecure::sharedKey()) {
                 $request->merge(['system' => 'APP', 'request-id' => (string) \Illuminate\Support\Str::uuid()]);
                  $userToken = $request->token ?? $request->app_key ?? $request->user_id ?? $request->id ?? null;
-                $user = User::where(['id' => $token->verifyAppToken($userToken), 'status' => 1])->first();
+                $user = User::where(['id' => $token->verifyAppToken((string)$userToken), 'status' => 1])->first();
                 if (!$user) {
                     return response()->json(['message' => 'session  expired', 'status' => 'fail'], 401);
                 }

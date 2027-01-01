@@ -134,7 +134,7 @@ Route::middleware(['services'])->group(function () {
 // fund
 // Route::any('monnify_webhook_new_fund_g_developer_errfgddgdhe', [PaymentController::class, 'MonnifyWebhook']);
 Route::any('callback/simserver', [WebhookController::class, 'Simserver']);
-Route::any('xixapay/calling/payment/secure/techboy/6392', [PaymentController::class, 'Xixapay']);
+Route::post('xixapay/calling/payment/secure/techboy/6392', [PaymentController::class, 'Xixapay']);
 Route::any('quicklysim/connect/secure/hssh/techboy/8637', [WebhookController::class, 'Quicklysim']);
 Route::any('paystack/adex/secure/{id}/secure', [PaymentController::class, 'Paystack']);
 Route::post('adex/webhook/secure', [WebhookController::class, 'AdexWebhook']);
@@ -178,6 +178,23 @@ Route::middleware(['webSecure'])->group(function () {
         Route::get('check/banks/user/gstar/{id}/secure/this/site/here', [Banks::class, 'GetBanksArray']);
         Route::post('update-kyc-here/adex/secure', [PaymentController::class, 'UpdateKYC']);
         Route::post('update-kyc-address/adex/secure', [PaymentController::class, 'UpdateKYCAddress']);
-        Route::post('withdraw', [WithdrawalController::class, 'Transfer']);
+        Route::post('withdraw', [WithdrawalController::class, 'Transfer'])->middleware('throttle:5,1');
     });
+});
+// Mobile v1: separate contract for the Expo client, with scoped Sanctum tokens.
+Route::prefix('mobile/v1')->group(function () {
+    $mobile = \App\Http\Controllers\API\MobileController::class;
+    Route::post('account/login', [$mobile,'login'])->middleware('throttle:5,1');
+    Route::post('account/register', [$mobile,'register'])->middleware('throttle:3,1');
+    Route::get('user', [$mobile,'profile']);
+    Route::get('wallet/balance', [$mobile,'balance']);
+    Route::get('transactions', [$mobile,'history']);
+    Route::get('notifications', [$mobile,'notifications']);
+    Route::post('user/generate-account', [$mobile,'generateAccount'])->middleware('throttle:3,1');
+    Route::post('user/verify-pin', [$mobile,'verifyPin'])->middleware('throttle:5,1');
+    Route::post('wallet/verify-bank', [$mobile,'verifyBank'])->middleware('throttle:10,1');
+    Route::post('wallet/withdraw', [$mobile,'withdraw'])->middleware('throttle:5,1');
+    Route::post('account/logout', [$mobile,'logout']);
+    Route::post('wallet/transfer', [$mobile,'transfer'])->middleware('throttle:5,1');
+    Route::get('data/plans', [$mobile,'dataPlans']);
 });

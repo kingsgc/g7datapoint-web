@@ -27,44 +27,50 @@ class PaymentController extends Controller
     {
         $adexKey = AdexKey::first();
         $payload = $request->getContent();
-        $secret = $adexKey->x_skey;
-        $xixapay_signature = $request->header('xixapay');
-        $hashkey = hash_hmac('sha256', $payload, $secret);
-        if ($xixapay_signature !== $hashkey) {
+        $secret = (string) ($adexKey->x_skey ?? '');
+        $signature = (string) $request->header('xixapay', '');
+        if ($secret === '' || !hash_equals(hash_hmac('sha256', $payload, $secret), $signature)) {
             return response()->json('Unknown source', 403);
         }
         $data = json_decode($payload, true);
-        $status = $data['notification_status'];
-        $amount_paid = floatval($data['amount_paid']);
+        if (!is_array($data)) return response()->json('Invalid payload', 422);
+        if (($data['notification_status'] ?? '') !== 'payment_successful' ||
+            ($data['transaction_status'] ?? '') !== 'success') {
+            return response()->json('Event ignored', 200);
+        }
+        $validator = Validator::make($data, [
+            'transaction_id'=>'required|string|max:190',
+            'amount_paid'=>'required|numeric|min:0.01|max:100000000|decimal:0,2',
+            'customer.email'=>'required|email',
+            'receiver.account_number'=>'required|string|max:32',
+        ]);
+        if ($validator->fails()) return response()->json('Invalid payment details', 422);
+        $amount_paid = round((float)$data['amount_paid'], 2);
         $reference = $data['transaction_id'];
         $customer_email = $data['customer']['email'];
-        if (Deposit::where('monify_ref', $reference)->exists()) {
-            return response()->json('Transaction Ref Exists', 200);
-        }
-        $user = User::where(['email' => $customer_email, 'status' => 1])->first();
-        if (!$user) {
-            return response()->json('Unable to find user', 403);
-        }
+        $account = $data['receiver']['account_number'];
+        if (Deposit::where('monify_ref', $reference)->exists()) return response()->json('Transaction Ref Exists', 200);
+        $user = User::where(['email'=>$customer_email,'status'=>1])->first();
+        if (!$user) return response()->json('Unable to find user', 422);
+        $static = in_array($account, array_map('strval', array_filter([$user->palmpay,$user->kolo_moni,$user->safe])), true);
+        $dynamic = DB::table('xixapay_dynamic_accounts')->where('user_id',$user->id)->where('account_number',$account)->where('amount',$amount_paid)->exists();
+        if (!$static && !$dynamic) return response()->json('Account ownership not confirmed', 422);
         $setting = Setting::first();
+        if (!$setting) return response()->json('Payment configuration unavailable', 503);
         $type = strtolower($setting->xixapay_charge_type ?? 'flat');
-        $chargeValue = (float) $setting->xixapay_charge_value;
-        $cap = (float) $setting->xixapay_charge_cap;
-        if ($type === 'percentage') {
-            $charges = ($amount_paid / 100) * $chargeValue;
-            if ($cap > 0 && $charges > $cap) {
-                $charges = $cap;
-            }
-        } else {
-            $charges = $chargeValue;
-        }
-        $credit = $amount_paid - $charges;
+        $chargeValue = max(0, (float)$setting->xixapay_charge_value);
+        $cap = max(0, (float)$setting->xixapay_charge_cap);
+        $charges = $type === 'percentage' ? $amount_paid * $chargeValue / 100 : $chargeValue;
+        if ($type === 'percentage' && $cap > 0) $charges = min($cap, $charges);
+        $charges = min($amount_paid, round($charges, 2));
+        $credit = round($amount_paid - $charges, 2);
+        if ($credit <= 0) return response()->json('Payment requires reconciliation', 422);
         $transid = $this->purchase_ref('AUTOMATED_');
-        DB::beginTransaction();
-        $user = User::where('id', $user->id)->lockForUpdate()->first();
-        // Double-check reference inside transaction
-        if (Deposit::where('monify_ref', $reference)->exists()) {
-            DB::rollBack();
-            return response()->json('Transaction Ref Exists', 200);
+        return DB::transaction(function () use ($user,$reference,$amount_paid,$credit,$charges,$transid) {
+        $user = User::where('id',$user->id)->lockForUpdate()->first();
+        if (Deposit::where('monify_ref',$reference)->exists() ||
+            !DB::table('xixapay_receipts')->insertOrIgnore(['reference'=>$reference,'user_id'=>$user->id,'created_at'=>now(),'updated_at'=>now()])) {
+            return response()->json('Transaction Ref Exists',200);
         }
         // Insert deposit
         Deposit::create([
@@ -110,8 +116,8 @@ class PaymentController extends Controller
         ]);
         // Referral
         $this->handleReferral($user, $credit);
-        DB::commit();
         return response()->json('ok');
+        }, 3);
     }
      public function Billstack(Request $request)
     {
@@ -688,6 +694,8 @@ class PaymentController extends Controller
         $number            = $request->data['number'];
         $validation_type   = $request->data['validation_type'];
         $validation_input  = $request->data['validation_input'];
+        $adexKey = AdexKey::first();
+        if (!$adexKey || !$adexKey->x_skey || !$adexKey->x_akey || !$adexKey->x_business_id) return response()->json(['status'=>'fail','message'=>'Verification unavailable'],503);
         $charges = ($request_type === 'bvn') ? 50 : 30;
         $user = auth()->user();
         if ($user->bal < $charges) {
@@ -698,6 +706,10 @@ class PaymentController extends Controller
         }
         DB::beginTransaction();
         $user = User::where('id', $user->id)->lockForUpdate()->first();
+        if ($user->bal < $charges) {
+            DB::rollBack();
+            return response()->json(['status'=>'fail','message'=>'Insufficient balance'],403);
+        }
         $oldBal = $user->bal;
         $newBal = $oldBal - $charges;
         $user->bal = $newBal;
@@ -717,7 +729,7 @@ class PaymentController extends Controller
         ]);
         DB::commit();
         $adexKey = AdexKey::first();
-        $response = Http::withHeaders([
+        $response = Http::connectTimeout(5)->timeout(20)->withHeaders([
             'api-key'       => $adexKey->x_akey,
             'Authorization' => 'Bearer ' . $adexKey->x_skey,
         ])->post('https://api.xixapay.com/api/identity/verify', [
@@ -729,7 +741,7 @@ class PaymentController extends Controller
         if (!$response->ok()) {
             \Log::error('XixPay identity verify failed', [
                 'status' => $response->status(),
-                'body'   => $response->body(),
+
                 'user_id' => $user->id,
             ]);
             return response()->json([
@@ -774,28 +786,11 @@ class PaymentController extends Controller
                     'message' => 'Validation input does not match the identity record.'
                 ], 400);
             }
-            $profileImagePath = null;
-            if (!empty($apiData['biometric_data']['photo'])) {
-                try {
-                    $photoBase64 = $apiData['biometric_data']['photo'];
-                    $photoData   = base64_decode($photoBase64);
-
-                    if ($photoData !== false) {
-                        $fileName = 'kyc_' . $user->id . '_' . time() . '.jpg';
-                        $filePath = 'kyc_profiles/' . $fileName;
-                        \Storage::disk('public')->put($filePath, $photoData);
-                        $profileImagePath = 'storage/' . $filePath;
-                    }
-                } catch (\Exception $e) {
-                    $profileImagePath = null;
-                }
-            }
             // ✅ Save verified KYC profile
             KYCProfile::updateOrCreate(
                 ['user_id' => $user->id],
                 [
                     'user_email'         => $user->email,
-                    'profile_image'      => $profileImagePath,
                     'request_type'       => $request_type,
                     'number'             => $number,
                     'phone_number'       => $apiData['contact_details']['phone_number'] ?? null,
@@ -806,7 +801,7 @@ class PaymentController extends Controller
                     'first_name'         => $apiData['personal_details']['first_name'] ?? null,
                     'last_name'          => $apiData['personal_details']['last_name'] ?? null,
                     'middle_name'        => $apiData['personal_details']['middle_name'] ?? null,
-                    'ServerResponse'     => $response->body()
+                    'ServerResponse'     => null
                 ]
             );
             $user->bvn = $number;
@@ -823,6 +818,7 @@ class PaymentController extends Controller
     public function DynamicAccount(Request $request)
     {
         $adexKey = AdexKey::first();
+        if (!$adexKey || !$adexKey->x_skey || !$adexKey->x_akey || !$adexKey->x_business_id) return response()->json(['status'=>'fail','message'=>'Payment unavailable'],503);
         $validator = Validator::make($request->all(), [
             'data.amount' => 'required|numeric|min:' . $adexKey->min . '|max:' . $adexKey->max,
         ]);
@@ -834,7 +830,7 @@ class PaymentController extends Controller
         }
         $check = auth()->user();
         try {
-            $create_dynamic = Http::withHeaders([
+            $create_dynamic = Http::connectTimeout(5)->timeout(20)->withHeaders([
                 'Authorization' => 'Bearer ' . $adexKey->x_skey,
                 'api-key' => $adexKey->x_akey,
                 'Content-Type' => 'application/json',
@@ -858,7 +854,9 @@ class PaymentController extends Controller
             $bankName = $jsonData['bankAccounts'][0]['bankName'];
             $accountName = $jsonData['bankAccounts'][0]['accountName'];
             $accountNumber = $jsonData['bankAccounts'][0]['accountNumber'];
-            $expirationTime = $jsonData['bankAccounts'][0]['expire_at'];
+            $expirationTime = $jsonData['bankAccounts'][0]['expire_at'] ?? null;
+            if (!preg_match('/^\d{10}$/D', (string)$accountNumber)) return response()->json(['status'=>'fail','message'=>'Invalid account returned by provider'],502);
+            DB::table('xixapay_dynamic_accounts')->insert(['user_id'=>$check->id,'account_number'=>$accountNumber,'amount'=>$request->data['amount'],'expires_at'=>$expirationTime ? Carbon::parse($expirationTime) : null,'created_at'=>now(),'updated_at'=>now()]);
             return response()->json(['status' => 'success', 'message' => 'dynamic account created', 'data' => ['account_number' => $accountNumber, 'account_name' => $accountName, 'bank_name' =>  $bankName, 'expire_at' => $expirationTime, 'charges' => $this->getXixapayChargeText(), 'amount' => $request->data['amount']]], 200);
         }
         return response()->json(['status' => 'fail', 'message' => 'Unable to generate Dynamic Account Number Please Try Again Later'], 403);

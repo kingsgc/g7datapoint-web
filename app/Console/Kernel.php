@@ -17,7 +17,7 @@ class Kernel extends ConsoleKernel
     {
         // $schedule->command('inspire')->hourly();
         $schedule->command('queue:work')->everyMinute()->withoutOverlapping();
-        $schedule->command('transactions:auto-resolve --minutes=20')->everyFiveMinutes()->withoutOverlapping();
+        // Disabled: timeout is not proof of failure. Reconcile pending transactions against provider records.
     }
 
     /**
